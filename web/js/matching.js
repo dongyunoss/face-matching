@@ -20,7 +20,7 @@
 //
 // 5) 추천 순서 = 매칭 점수 내림차순, 한 번에 DECK_SIZE 명
 //
-// 6) 취향 학습: 좋아요 n개 → 이상형 벡터 = (1-β)·고른 이상형 + β·좋아요한 얼굴 평균, β = n/(n+LEARN_K)
+// 6) 취향 학습: 만남 후 피드백 n표 → 이상형 벡터 = (1-β)·고른 이상형 + β·피드백 동물상 분포, β = n/(n+LEARN_K)
 import {
   CLASSES, DEFAULT_IMPORTANCE, DISTANCE_SCORE, FACTORS, INTEREST_KEYWORDS, LEARN_K, PREF_RANK_WEIGHTS, REGION_GROUPS,
 } from "./config.js";
@@ -43,7 +43,7 @@ export function fit(pref, face) {
   return mx > 0 ? dot(pref, face) / mx : 0;
 }
 
-/** 취향 학습: 고른 이상형과 좋아요한 상대들의 얼굴 평균을 섞는다 */
+/** 취향 학습: 고른 이상형과, 피드백으로 모인 동물상 벡터(표 하나 = 벡터 하나)의 평균을 섞는다 */
 export function learnedPref(statedPref, likedFaces = []) {
   const n = likedFaces.length;
   if (n === 0) return statedPref;

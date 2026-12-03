@@ -1,6 +1,7 @@
 // 화면 흐름: 시작 → ①사진(동물상) → ②기본 정보 → ③이상형·MBTI → ④자기소개 → AI 매칭 → 추천 카드(스와이프)
 import {
-  CLASSES, DECK_SIZE, DEFAULT_IMPORTANCE, DEMO_LIKE_BACK, FACTORS, HOBBIES, IMPORTANCE_LEVELS, MBTI_TYPES, REGIONS,
+  CLASSES, DECK_SIZE, DEFAULT_IMPORTANCE, DEMO_LIKE_BACK, FACTORS, FEEDBACK, FEEDBACK_REASONS, HOBBIES, IMPORTANCE_LEVELS,
+  MBTI_TYPES, REGIONS,
 } from "./config.js";
 import { DEMO_CANDIDATES } from "./candidates.js";
 import * as db from "./db.js";
@@ -18,21 +19,38 @@ const state = {
     nickname: "", gender: null, age: 25, region: REGIONS[0], seek: null, ageMin: 20, ageMax: 32,
     hobbies: [], bio: "", mbti: null, prefMbti: [], prefRank: [], face: null, faceType: null,
     importance: { ...DEFAULT_IMPORTANCE },
+    fbTypes: [],              // 만남 후 피드백으로 이상형에 더한 동물상 [{ id: 상대, type: 클래스 번호, w: 표 수 }]
+    trainConsent: false,      // AI 개선용으로 잘라낸 얼굴 사진을 서버에 저장하는 데 동의했는지 (실제 회원 모드)
   },
   faceImg: null,              // 이번 세션에서만 쓰는 내 얼굴 썸네일 (저장 안 함)
   pool: [],                   // 이번 매칭에 쓴 후보 전체 (데모 40명 또는 실제 회원)
   matches: [], deckIndex: 0, decisions: {}, source: "", mode: "demo",
+  matchedAt: {},              // 상대 id -> 매칭된 시각(ms). 만남 후 피드백을 언제 물을지 정하는 데 쓴다
+  feedback: {},               // 상대 id -> { status, askAfter, laterCount, answers, applied }
+  chats: {},                  // 상대 id -> [{ from: "me" | "them", text, ts }]
+  chatRead: {},               // 상대 id -> 내가 마지막으로 읽은 메시지 시각
+  chatId: null,               // 지금 열려 있는 채팅 상대
+  fb: null,                   // 지금 답하고 있는 피드백 { id, step, met, again, reasons, verdict, actualType }
   history: [], editing: false, user: null, visionReady: null,
 };
 
 // ───────── 저장 (브라우저에만) ─────────
 function persist() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ me: state.me, decisions: state.decisions })); } catch { /* 저장 불가 환경 */ }
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify({
+      me: state.me, decisions: state.decisions, matchedAt: state.matchedAt, feedback: state.feedback,
+      chats: state.mode === "real" ? {} : state.chats, chatRead: state.chatRead }));   // 실제 회원의 대화는 서버에만 둔다
+  } catch { /* 저장 불가 환경 */ }
 }
 function restore() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
-    if (saved?.me?.face && saved.me.nickname && saved.me.prefRank?.length) { Object.assign(state.me, saved.me); state.decisions = saved.decisions ?? {}; return true; }
+    if (saved?.me?.face && saved.me.nickname && saved.me.prefRank?.length) {
+      Object.assign(state.me, saved.me);
+      state.decisions = saved.decisions ?? {}; state.matchedAt = saved.matchedAt ?? {}; state.feedback = saved.feedback ?? {};
+      state.chats = saved.chats ?? {}; state.chatRead = saved.chatRead ?? {};
+      return true;
+    }
   } catch { /* 무시 */ }
   return false;
 }
@@ -47,6 +65,7 @@ function go(id, { push = true } = {}) {
   if (id === "s-pref") renderPref();
   if (id === "s-bio") fillBio();
   if (id !== "s-photo") stopCamera();
+  if (id !== "s-chat") stopChatPolling();
 }
 document.querySelectorAll("[data-back]").forEach(b => b.addEventListener("click", () => {
   if (state.editing) { state.editing = false; state.history = []; go("s-app", { push: false }); return; }
@@ -150,7 +169,7 @@ async function analyze(frameCanvas) {
     await sleep(500);   // 스캔 연출
     state.me.face = probs;
     state.me.faceType = CLASSES[argmax(probs)].id;
-    state.faceImg = face.toDataURL("image/jpeg", 0.85);
+    state.faceImg = face.toDataURL("image/jpeg", 0.95);
     stopCamera();
     $("face").hidden = false; $("cam-placeholder").hidden = true;
     $("btn-camera").textContent = "📷 다시 찍기";
@@ -344,21 +363,22 @@ $("btn-find-real").addEventListener("click", onFind);
 // ───────── AI 매칭 ─────────
 const decidedIds = kinds => Object.keys(state.decisions).filter(id => kinds.includes(state.decisions[id]));
 const findCandidate = id => state.pool.find(c => c.id === id);
-/** 좋아요(매칭 포함)한 상대들의 얼굴 확률 벡터 -> 취향 학습에 사용 */
-const likedFaces = () => decidedIds(["like", "match"]).map(findCandidate).filter(Boolean).map(c => c.face);
+/** 만남 후 피드백에서 '또 보고 싶다'고 한 상대의 동물상 -> 취향 학습에 쓰는 벡터 (표 하나 = 벡터 하나) */
+const feedbackVotes = () => (state.me.fbTypes ?? []).flatMap(e =>
+  Array.from({ length: e.w }, () => CLASSES.map((_, i) => (i === e.type ? 1 : 0))));
 
-/** 매칭 계산용 내 프로필. 이상형 벡터는 고른 이상형 + 좋아요 기록으로 학습한 값 */
+/** 매칭 계산용 내 프로필. 이상형 벡터는 고른 이상형 + 만남 후 피드백으로 학습한 값 */
 function profileForMatch() {
   const m = state.me;
-  return { ...m, id: state.user?.id ?? "me", pref: learnedPref(prefVector(m.prefRank, CLASSES.length), likedFaces()) };
+  return { ...m, id: state.user?.id ?? "me", pref: learnedPref(prefVector(m.prefRank, CLASSES.length), feedbackVotes()) };
 }
 
 /** 아직 좋아요/넘기기 하지 않은 후보 중 매칭 점수 상위 DECK_SIZE 명 */
 function nextBatch() {
   state.matches = recommend(profileForMatch(), state.pool, DECK_SIZE, new Set(Object.keys(state.decisions)));
   state.deckIndex = 0;
-  const n = likedFaces().length;
-  $("match-source").textContent = `${state.source}${n ? ` · 좋아요 ${n}개로 취향 학습` : ""}`;
+  const n = (state.me.fbTypes ?? []).length;
+  $("match-source").textContent = `${state.source}${n ? ` · 피드백 ${n}건 반영` : ""}`;
 }
 
 async function runMatching(mode = "demo") {
@@ -376,6 +396,13 @@ async function runMatching(mode = "demo") {
         // 서버의 좋아요 기록으로 상태를 맞춘다: 내가 좋아요 + 상대도 나를 좋아요 = 매칭
         const { liked, likedMe } = await db.fetchLikeState();
         liked.forEach(id => { state.decisions[id] = likedMe.has(id) ? "match" : "like"; });
+        decidedIds(["match"]).forEach(id => { state.matchedAt[id] ??= Date.now(); });
+        state.chats = await db.fetchChats();
+        // AI 개선용 사진: 동의했고 이번에 찍은 사진이 있으면 올리고, 동의하지 않았으면 서버에 남은 사진을 지운다
+        try {
+          if (state.me.trainConsent && state.faceImg) await db.uploadTrainFace(state.faceImg);
+          else if (!state.me.trainConsent) await db.deleteTrainFace();
+        } catch (err) { console.error(err); toast("AI 개선용 사진을 처리하지 못했어요: " + err.message); }
         return [p, `실제 회원 ${p.length}명 중`];
       }
       return [DEMO_CANDIDATES, `데모 후보 ${DEMO_CANDIDATES.length}명 중`];
@@ -527,6 +554,7 @@ async function decide(kind) {
     }
   }
   state.decisions[m.candidate.id] = matched ? "match" : kind;
+  if (matched) state.matchedAt[m.candidate.id] = Date.now();
   persist();
   await sleep(260);
   state.deckIndex++;
@@ -572,8 +600,12 @@ function showItsAMatch(m) {
   avatarHTML($("pair-me"), state.me, state.faceImg);
   avatarHTML($("pair-them"), m.candidate);
   $("icebreaker-text").textContent = icebreaker(m);
+  $("match-dialog").dataset.id = m.candidate.id;
   $("match-dialog").showModal();
 }
+$("match-form").addEventListener("submit", e => {
+  if (e.submitter?.value === "chat") openChat($("match-dialog").dataset.id);
+});
 
 function showDetail(m) {
   const c = m.candidate, t = typeOf(c), d = state.decisions[c.id];
@@ -599,25 +631,326 @@ function switchTab(id) {
 }
 document.querySelectorAll(".tabbar button").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
+const lastMsg = id => (state.chats[id] ?? []).at(-1);
+const isUnread = id => { const m = lastMsg(id); return Boolean(m && m.from === "them" && m.ts > (state.chatRead[id] ?? 0)); };
+
+/** 대화 탭: 매칭된 상대(대화 목록) + 보낸 좋아요 */
 function renderMatchesTab() {
-  const item = (c, matched) => {
-    const t = typeOf(c);
-    return `<button class="strip-item${matched ? " matched" : ""}" data-id="${esc(c.id)}"><span class="av g-${t.id}">${t.emoji}</span>${esc(c.nickname)}</button>`;
-  };
-  const matched = decidedIds(["match"]).map(findCandidate).filter(Boolean);
+  const matched = decidedIds(["match"]).map(findCandidate).filter(Boolean)
+    .sort((x, y) => (lastMsg(y.id)?.ts ?? state.matchedAt[y.id] ?? 0) - (lastMsg(x.id)?.ts ?? state.matchedAt[x.id] ?? 0));
+  $("chat-list").innerHTML = matched.length ? matched.map(c => {
+    const t = typeOf(c), m = lastMsg(c.id);
+    return `<li><button class="chat-row" data-chat="${esc(c.id)}">
+      <span class="av g-${t.id}">${t.emoji}</span>
+      <span><b>${esc(c.nickname)}<small>${c.age}세 · ${t.ko}</small></b>
+        <span class="prev">${m ? (m.from === "me" ? "나: " : "") + esc(m.text) : "매칭됐어요! 먼저 인사해 보세요"}</span></span>
+      ${isUnread(c.id) ? '<i class="dot" aria-label="새 메시지"></i>' : "<i></i>"}
+    </button></li>`;
+  }).join("") : `<li class="empty">아직 매칭된 상대가 없어요. 서로 좋아요를 누르면 여기에서 대화할 수 있어요.</li>`;
+
   const waiting = decidedIds(["like"]).map(findCandidate).filter(Boolean);
-  $("match-strip-matched").innerHTML = matched.length ? matched.map(c => item(c, true)).join("")
-    : `<div class="empty">아직 매칭된 상대가 없어요.</div>`;
-  $("match-strip").innerHTML = waiting.length ? waiting.map(c => item(c, false)).join("")
-    : `<div class="empty">추천 탭에서 오른쪽으로 넘기면 좋아요가 보내져요 →</div>`;
-  if (matched.length && $("tab-matches").hidden) $("match-dot").hidden = false;
+  $("match-strip").innerHTML = waiting.length ? waiting.map(c => {
+    const t = typeOf(c);
+    return `<button class="strip-item" data-id="${esc(c.id)}"><span class="av g-${t.id}">${t.emoji}</span>${esc(c.nickname)}</button>`;
+  }).join("") : `<div class="empty">추천 탭에서 오른쪽으로 넘기면 좋아요가 보내져요 →</div>`;
+  if (matched.some(c => isUnread(c.id) || !lastMsg(c.id)) && $("tab-matches").hidden) $("match-dot").hidden = false;
+  renderFeedbackCard();
 }
 const openById = e => {
   const c = findCandidate(e.target.closest("[data-id]")?.dataset.id);
   if (c) showDetail({ candidate: c, ...matchScore(profileForMatch(), c) });
 };
 $("match-strip").addEventListener("click", openById);
-$("match-strip-matched").addEventListener("click", openById);
+$("chat-list").addEventListener("click", e => {
+  const id = e.target.closest("[data-chat]")?.dataset.chat;
+  if (id) openChat(id);
+});
+
+// ───────── 채팅 ─────────
+// 데모: 메시지를 이 기기에만 저장하고, 가상 상대가 정해진 문장으로 자동 응답한다.
+// 실제 회원: Supabase messages 표에 저장하고, 채팅 화면이 열려 있는 동안 몇 초마다 새 메시지를 확인한다.
+const CHAT_POLL_MS = 4000;
+let chatTimer = null;
+function stopChatPolling() { clearInterval(chatTimer); chatTimer = null; }
+
+async function syncChats() {                    // 실제 회원 모드: 서버의 대화를 불러온다
+  if (state.mode !== "real") return;
+  state.chats = await db.fetchChats();
+}
+
+function openChat(id) {
+  if (!findCandidate(id)) return;
+  state.chatId = id;
+  go("s-chat", { push: false });
+  renderChat();
+  if (state.mode === "real") {
+    stopChatPolling();
+    const refresh = async () => {
+      try {
+        const before = (state.chats[id] ?? []).length;
+        await syncChats();
+        if (state.chatId === id && (state.chats[id] ?? []).length !== before) renderChat();
+      } catch (err) { console.error(err); }
+    };
+    refresh();
+    chatTimer = setInterval(refresh, CHAT_POLL_MS);
+  }
+}
+
+function closeChat() {
+  stopChatPolling();
+  state.chatId = null;
+  go("s-app", { push: false });
+  switchTab("tab-matches");
+  renderMatchesTab();
+}
+
+function renderChat() {
+  const id = state.chatId, c = findCandidate(id), t = typeOf(c), msgs = state.chats[id] ?? [];
+  $("chat-who").innerHTML = `<span class="av g-${t.id}">${t.emoji}</span>
+    <span><b>${esc(c.nickname)}, ${c.age}</b><span class="muted small">${esc(c.region ?? "")} · ${t.ko}${c.mbti ? " · " + esc(c.mbti) : ""}</span></span>`;
+  $("chat-body").innerHTML =
+    `<div class="chat-pill">매칭됐어요. 대화를 시작해 보세요${state.mode === "demo" ? "<br>데모 상대는 자동으로 답해요" : ""}</div>` +
+    msgs.map(m => `<div class="bubble ${m.from === "me" ? "me" : "them"}">${esc(m.text)}</div>`).join("");
+  $("chat-body").scrollTop = $("chat-body").scrollHeight;
+  const first = msgs.length === 0;                 // 첫 마디 추천은 대화가 비어 있을 때만
+  $("chat-suggest").hidden = !first;
+  if (first) {
+    const line = icebreaker({ candidate: c, ...matchScore(profileForMatch(), c) });
+    $("chat-suggest").innerHTML = `<button type="button" data-line="${esc(line)}"><small>AI 추천 첫 마디 · 눌러서 입력</small>${esc(line)}</button>`;
+  }
+  const m = msgs.at(-1);
+  if (m) { state.chatRead[id] = m.ts; persist(); }
+}
+
+/** 데모 상대의 자동 응답 (n = 지금까지 상대가 보낸 메시지 수) */
+function demoReply(c, n) {
+  const tag = interestTags(c)[0], me = state.me.nickname;
+  const lines = [
+    `안녕하세요, ${me}님! 반가워요 :)`,
+    tag ? `저는 요즘 ${tag}에 빠져 있어요. ${me}님은 쉬는 날에 뭐 하세요?` : `${me}님은 쉬는 날에 주로 뭐 하세요?`,
+    "오, 좋네요! 저도 해 보고 싶어요",
+    "이번 주말에 시간 괜찮으세요?",
+    "좋아요 :)",
+  ];
+  return lines[Math.min(n, lines.length - 1)];
+}
+
+$("chat-suggest").addEventListener("click", e => {
+  const line = e.target.closest("[data-line]")?.dataset.line;
+  if (line) { $("chat-text").value = line; $("chat-text").focus(); }
+});
+$("chat-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const id = state.chatId, text = $("chat-text").value.trim();
+  if (!id || !text) return;
+  $("chat-text").value = "";
+  if (state.mode === "real") {
+    try { await db.sendMessage(id, text); await syncChats(); }
+    catch (err) { console.error(err); $("chat-text").value = text; toast("메시지를 보내지 못했어요: " + err.message); return; }
+    if (state.chatId === id) renderChat();
+    return;
+  }
+  const list = (state.chats[id] ??= []);
+  list.push({ from: "me", text, ts: Date.now() });
+  persist(); renderChat();
+  setTimeout(() => {                                // 가상 상대의 자동 응답
+    const c = findCandidate(id);
+    if (!c) return;
+    list.push({ from: "them", text: demoReply(c, list.filter(m => m.from === "them").length), ts: Date.now() });
+    persist();
+    if (state.chatId === id) renderChat(); else renderMatchesTab();
+  }, 900);
+});
+$("chat-back").addEventListener("click", closeChat);
+$("chat-who").addEventListener("click", () => {
+  const c = findCandidate(state.chatId);
+  if (c) showDetail({ candidate: c, ...matchScore(profileForMatch(), c) });
+});
+
+// ───────── 만남 후 피드백 ─────────
+// 매칭 탭 맨 위에서 묻기 → ① 만났는지 → ② 다시 보고 싶은지 → ③ 동물상이 맞았는지 → 반영 결과
+const DAY = 24 * 60 * 60 * 1000;
+const FB_CLOSED = ["done", "declined", "skipped"];
+
+/** 지금 물어볼 상대 (매칭된 뒤 정해진 날이 지났고 아직 답하지 않은 첫 번째 상대) */
+function feedbackDue() {
+  const now = Date.now();
+  const delay = (state.mode === "demo" ? FEEDBACK.delayDaysDemo : FEEDBACK.delayDays) * DAY;
+  return decidedIds(["match"]).map(findCandidate).filter(Boolean).find(c => {
+    const f = state.feedback[c.id];
+    if (f && FB_CLOSED.includes(f.status)) return false;
+    return now >= Math.max((state.matchedAt[c.id] ?? now) + delay, f?.askAfter ?? 0);
+  });
+}
+
+function renderFeedbackCard() {
+  const c = feedbackDue(), box = $("fb-card");
+  box.hidden = !c;
+  if (!c) return;
+  const t = typeOf(c), days = Math.floor((Date.now() - (state.matchedAt[c.id] ?? Date.now())) / DAY);
+  box.dataset.id = c.id;
+  box.innerHTML = `
+    <div class="who"><span class="av g-${t.id}">${t.emoji}</span>
+      <div><div class="q">${esc(c.nickname)}님과 만나 보셨나요?</div>
+        <div class="muted small">${days >= 1 ? `매칭된 지 ${days}일 됐어요. ` : ""}질문은 3개예요.</div></div></div>
+    <div class="btn-row"><button class="btn primary" data-fb="start">답하기</button><button class="btn" data-fb="later">나중에</button></div>
+    <div class="fb-lock">🔒 답변은 상대에게 공개되지 않아요</div>`;
+  if ($("tab-matches").hidden) $("match-dot").hidden = false;
+}
+$("fb-card").addEventListener("click", e => {
+  const act = e.target.closest("[data-fb]")?.dataset.fb, id = $("fb-card").dataset.id;
+  if (!act) return;
+  if (act === "later") {                       // 하루 뒤에 한 번만 더 묻는다
+    const f = state.feedback[id] ?? {};
+    const laterCount = (f.laterCount ?? 0) + 1;
+    state.feedback[id] = laterCount > 1 ? { ...f, status: "skipped", laterCount }
+      : { ...f, status: "later", laterCount, askAfter: Date.now() + FEEDBACK.laterDays * DAY };
+    persist(); renderFeedbackCard();
+    toast(laterCount > 1 ? "이 상대에 대해서는 더 묻지 않을게요" : "내일 다시 물어볼게요");
+    return;
+  }
+  const prev = state.feedback[id]?.answers;
+  state.fb = { id, step: 1, met: null, again: null, reasons: [], verdict: null, actualType: null, ...(prev ?? {}) };
+  go("s-feedback", { push: false });
+  renderFeedback();
+});
+
+function renderFeedback() {
+  const fb = state.fb, c = findCandidate(fb.id), t = typeOf(c);
+  const partner = `<div class="fb-partner"><span class="av g-${t.id}">${t.emoji}</span>
+    <div><b>${esc(c.nickname)}, ${c.age}</b><span class="muted small">${esc(c.region ?? "")} · ${t.ko}${c.mbti ? " · " + esc(c.mbti) : ""}</span></div></div>`;
+  const lock = `<p class="fb-lock">🔒 답변은 ${esc(c.nickname)}님에게 공개되지 않아요</p>`;
+  const opt = (k, v, label) =>
+    `<button type="button" class="fb-opt${fb[k] === v ? " on" : ""}" data-k="${k}" data-v="${v}" aria-pressed="${fb[k] === v}">${label}</button>`;
+  let html = "";
+  if (fb.step === 1) {
+    html = `${partner}<h2>실제로 만나 보셨나요?</h2><p class="sub">만나지 않았어도 괜찮아요. 있는 그대로 알려 주세요.</p>
+      <div class="fb-opts">${opt("met", "met", "만났어요")}${opt("met", "notyet", "아직이요, 곧 만날 예정이에요")}${opt("met", "no", "만나지 않기로 했어요")}</div>${lock}`;
+  } else if (fb.step === 2) {
+    html = `<h2>다시 보고 싶은 분인가요?</h2><p class="sub">이런 분을 더 추천할지 정하는 데 써요.</p>
+      <div class="fb-opts">${opt("again", "yes", "네, 또 보고 싶어요")}${opt("again", "unsure", "잘 모르겠어요")}${opt("again", "no", "아니요")}</div>
+      ${fb.again === "no" ? "" : `<div class="fb-sub">어떤 점이 좋았나요?<small>여러 개 고를 수 있어요</small></div>
+      <div class="chips">${FEEDBACK_REASONS.map(r => `<button type="button" class="chip${fb.reasons.includes(r.id) ? " on" : ""}" data-k="reasons" data-v="${r.id}" aria-pressed="${fb.reasons.includes(r.id)}">${r.ko}</button>`).join("")}</div>`}`;
+  } else if (fb.step === 3) {
+    const top = c.face.map((p, i) => ({ p, i })).sort((a, b) => b.p - a.p).slice(0, 2)
+      .map(x => `${CLASSES[x.i].ko} ${Math.round(x.p * 100)}%`).join(" · ");
+    const seg = (v, label) => `<button type="button" class="${fb.verdict === v ? "on" : ""}" data-k="verdict" data-v="${v}" aria-pressed="${fb.verdict === v}">${label}</button>`;
+    html = `<div class="fb-ai"><span class="av g-${t.id}">${t.emoji}</span>
+        <div><span class="muted small">AI가 본 ${esc(c.nickname)}님</span><b>${t.ko}</b><span class="muted small">${top}</span></div></div>
+      <h2>동물상이 실제와 맞았나요?</h2><p class="sub">사진을 보여 주지 않는 대신, 만난 분의 답으로 AI 판정을 고쳐요.</p>
+      <div class="imp-seg fb-seg">${seg("match", "맞아요")}${seg("similar", "비슷해요")}${seg("different", "달랐어요")}</div>
+      ${fb.verdict !== "different" ? "" : `<div class="fb-sub">실제로는 어떤 동물상에 가까웠나요?</div>
+      <div class="animal-grid">${CLASSES.map((x, i) => `<button type="button" class="animal${fb.actualType === i ? " on" : ""}" data-k="actualType" data-v="${i}" aria-pressed="${fb.actualType === i}"><span class="e">${x.emoji}</span>${x.ko}</button>`).join("")}</div>`}`;
+  } else {
+    html = `<div class="fb-done"><div class="check">✓</div><h2>고마워요!</h2><p class="muted">다음 추천부터 이렇게 반영돼요.</p></div>
+      <div class="fb-changes">${fb.changes.map(([k, v]) => `<div><small>${k}</small>${esc(v)}</div>`).join("")}</div>${lock}`;
+  }
+  $("fb-body").innerHTML = html + `<div class="form-msg" id="fb-msg"></div>`;
+  const done = fb.step === 4;
+  $("fb-progress").style.width = done ? "100%" : `${Math.round(fb.step / 3 * 100)}%`;
+  $("fb-step-no").textContent = done ? "" : `${fb.step}/3`;
+  $("fb-next").textContent = done ? "매칭 탭으로" : fb.step === 3 ? "보내기" : "다음";
+  $("fb-edit").hidden = !done;
+}
+
+$("fb-body").addEventListener("click", e => {
+  const b = e.target.closest("[data-k]");
+  if (!b) return;
+  const fb = state.fb, k = b.dataset.k, v = b.dataset.v;
+  if (k === "reasons") fb.reasons = fb.reasons.includes(v) ? fb.reasons.filter(x => x !== v) : [...fb.reasons, v];
+  else if (k === "actualType") fb.actualType = Number(v);
+  else fb[k] = v;
+  renderFeedback();
+});
+
+function closeFeedback() {
+  state.fb = null;
+  go("s-app", { push: false });
+  switchTab("tab-matches");
+  renderMatchesTab(); renderProfileTab();
+}
+
+/** 이 상대에 대해 전에 반영한 내용을 되돌린다 (답변을 고칠 때 두 번 반영되지 않게) */
+function revertFeedback(id) {
+  const m = state.me;
+  m.fbTypes = (m.fbTypes ?? []).filter(e => e.id !== id);
+  for (const b of state.feedback[id]?.applied?.bumps ?? []) {
+    if (m.importance[b.factor] === b.to) m.importance[b.factor] = b.from;
+  }
+}
+
+/** 답을 내 추천 기준에 반영하고, 실제 회원 모드에서는 서버에도 저장한다 */
+async function applyFeedback() {
+  const fb = state.fb, c = findCandidate(fb.id), m = state.me;
+  revertFeedback(fb.id);
+  const changes = [], bumps = [];
+  const aiType = CLASSES.findIndex(x => x.id === typeOf(c).id);
+  const seenType = fb.verdict === "different" ? fb.actualType : aiType;     // 내가 실제로 본 동물상
+  if (fb.again === "yes") {
+    m.fbTypes.push({ id: fb.id, type: seenType, w: fb.reasons.includes("look") ? FEEDBACK.lookWeight : 1 });
+    changes.push(["이상형", `${CLASSES[seenType].ko}을 내 이상형에 조금 더 반영해요.`]);
+    const levels = IMPORTANCE_LEVELS.map(l => l.w);
+    for (const r of FEEDBACK_REASONS.filter(r => r.factor && fb.reasons.includes(r.id))) {
+      const cur = levels.indexOf(m.importance[r.factor]);
+      if (cur < 0 || cur >= levels.length - 1) continue;
+      bumps.push({ factor: r.factor, from: levels[cur], to: levels[cur + 1] });
+      m.importance[r.factor] = levels[cur + 1];
+      const name = FACTORS.find(f => f.id === r.factor).ko;
+      changes.push(["중요도", `${name} 중요도를 한 단계 올려요 (${IMPORTANCE_LEVELS[cur].ko} → ${IMPORTANCE_LEVELS[cur + 1].ko}).`]);
+    }
+  }
+  const verdictText = {
+    match: `${c.nickname}님의 동물상 판정이 맞았다고 기록해요.`,
+    similar: `${c.nickname}님의 동물상 판정이 비슷했다고 기록해요.`,
+    different: `${c.nickname}님이 ${CLASSES[seenType].ko}에 가깝다는 의견으로 기록해요. 같은 의견이 모이면 판정을 고쳐요.`,
+  }[fb.verdict];
+  changes.push(["AI 판정", verdictText + (state.mode === "demo" ? " (데모에서는 이 기기에만 저장돼요.)" : "")]);
+  const answers = { met: fb.met, again: fb.again, reasons: fb.reasons, verdict: fb.verdict, actualType: fb.actualType };
+  state.feedback[fb.id] = { ...(state.feedback[fb.id] ?? {}), status: "done", answers, applied: { bumps } };
+  persist();
+  if (state.mode === "real") {
+    try {
+      await db.sendTypeFeedback(fb.id, {
+        ...answers, aiType: CLASSES[aiType].id, actualType: fb.verdict === "different" ? CLASSES[fb.actualType].id : null });
+      await db.saveProfile(profileForMatch());       // 바뀐 이상형·중요도를 서버 프로필에도 반영
+    } catch (err) { console.error(err); toast("피드백을 서버에 저장하지 못했어요: " + err.message); }
+  }
+  fb.changes = changes;
+}
+
+$("fb-next").addEventListener("click", async () => {
+  const fb = state.fb, msg = t => ($("fb-msg").textContent = t);
+  if (fb.step === 1) {
+    if (!fb.met) return msg("하나를 골라 주세요.");
+    if (fb.met === "met") { fb.step = 2; return renderFeedback(); }
+    const f = state.feedback[fb.id] ?? {};
+    state.feedback[fb.id] = fb.met === "notyet"
+      ? { ...f, status: "notyet", askAfter: Date.now() + FEEDBACK.notYetDays * DAY }      // 일주일 뒤 다시 묻기
+      : { ...f, status: "declined" };                                                    // 추천에는 반영하지 않음
+    persist();
+    toast(fb.met === "notyet" ? "일주일 뒤에 다시 물어볼게요" : "알려 주셔서 고마워요");
+    return closeFeedback();
+  }
+  if (fb.step === 2) {
+    if (!fb.again) return msg("하나를 골라 주세요.");
+    if (fb.again === "no") fb.reasons = [];
+    fb.step = 3; return renderFeedback();
+  }
+  if (fb.step === 3) {
+    if (!fb.verdict) return msg("하나를 골라 주세요.");
+    if (fb.verdict === "different" && fb.actualType === null) return msg("가까웠던 동물상을 골라 주세요.");
+    $("fb-next").disabled = true;
+    try { await applyFeedback(); } finally { $("fb-next").disabled = false; }
+    fb.step = 4; return renderFeedback();
+  }
+  closeFeedback();
+});
+$("fb-back").addEventListener("click", () => {
+  const fb = state.fb;
+  if (fb.step === 2 || fb.step === 3) { fb.step--; renderFeedback(); } else closeFeedback();
+});
+$("fb-edit").addEventListener("click", () => { state.fb.step = 1; renderFeedback(); });
 
 function renderProfileTab() {
   const m = state.me, t = typeOf(m);
@@ -640,6 +973,17 @@ document.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click"
   state.editing = true;
   go(b.dataset.edit, { push: false });
 }));
+// AI 개선용 사진 동의 (실제 회원 모드에서만 보인다)
+$("train-consent").addEventListener("change", e => { state.me.trainConsent = e.target.checked; persist(); });
+$("btn-train-delete").addEventListener("click", async () => {
+  try {
+    await db.deleteTrainFace();
+    state.me.trainConsent = false; $("train-consent").checked = false; persist();
+    renderAuth();
+    toast("저장된 사진을 지우고 동의를 철회했어요");
+  } catch (err) { console.error(err); toast("지우지 못했어요: " + err.message); }
+});
+
 let resetArmed = false;
 $("btn-reset").addEventListener("click", () => {
   if (!resetArmed) {                       // confirm() 대신 한 번 더 눌러 확인
@@ -663,6 +1007,10 @@ function renderAuth() {
   document.querySelectorAll("[data-logout]").forEach(b => (b.onclick = () => db.signOut()));
   document.querySelectorAll("[data-login]").forEach(b => (b.onclick = () => { $("auth-msg").textContent = ""; $("auth-dialog").showModal(); }));
   $("btn-find-real").hidden = !(db.dbEnabled && state.user);
+  const member = Boolean(db.dbEnabled && state.user);
+  $("train-consent-row").hidden = !member;
+  $("train-consent").checked = Boolean(state.me.trainConsent);
+  $("btn-train-delete").hidden = !(member && state.me.trainConsent);
 }
 
 $("auth-form").addEventListener("submit", async e => {
@@ -695,6 +1043,8 @@ CapApp?.addListener("backButton", () => {
     document.querySelector(`#${current} [data-back]`).click();
     return;
   }
+  if (current === "s-chat") { closeChat(); return; }                  // 채팅: 대화 목록으로
+  if (current === "s-feedback") { $("fb-back").click(); return; }     // 피드백: 이전 질문으로
   if (current === "s-app" && $("tab-discover").hidden) { switchTab("tab-discover"); return; }   // 다른 탭: 추천 탭으로
   CapApp.minimizeApp();                                               // 그 외: 앱을 내려놓기 (종료하지 않음)
 });

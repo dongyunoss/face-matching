@@ -46,7 +46,7 @@ const toRow = (p, uid) => ({
   age_min: p.ageMin, age_max: p.ageMax, hobbies: p.hobbies,
   face_vec: p.face, pref_vec: p.pref, face_type: p.faceType,
   mbti: p.mbti || null, pref_mbti: p.prefMbti ?? [], bio: p.bio ?? "", region: p.region || null,
-  importance: p.importance ?? null, updated_at: new Date().toISOString(),
+  importance: p.importance ?? null, train_consent: Boolean(p.trainConsent), updated_at: new Date().toISOString(),
 });
 const fromRow = r => ({
   id: r.id, nickname: r.nickname, gender: r.gender, age: r.age, seek: r.seek,
@@ -106,4 +106,70 @@ export async function fetchLikeState() {
     liked: new Set(data.filter(r => r.from_id === user.id).map(r => r.to_id)),
     likedMe: new Set(data.filter(r => r.to_id === user.id).map(r => r.from_id)),
   };
+}
+
+// ───────── 만남 후 피드백 · AI 개선용 사진 ─────────
+// type_feedback 한 줄 = 내가(rater) 매칭된 상대(target)에 대해 남긴 답. 상대에게는 보이지 않는다.
+// 모인 답은 training/export_feedback.py 가 투표로 합쳐 재학습용 라벨로 만든다.
+
+/** 만남 후 피드백 저장 (같은 상대에 다시 답하면 덮어쓴다) */
+export async function sendTypeFeedback(targetId, fb) {
+  const c = await client();
+  const user = await currentUser();
+  if (!user) throw new Error("로그인이 필요합니다.");
+  const { error } = await c.from("type_feedback").upsert({
+    rater_id: user.id, target_id: targetId, met: fb.met === "met", again: fb.again, reasons: fb.reasons ?? [],
+    verdict: fb.verdict, ai_type: fb.aiType, actual_type: fb.actualType ?? null, updated_at: new Date().toISOString(),
+  }, { onConflict: "rater_id,target_id" });
+  if (error) throw error;
+}
+
+const TRAIN_BUCKET = "train-faces";
+
+/** 동의한 사용자의 잘라낸 얼굴 사진(224x224 JPEG) 1장을 비공개 저장소에 올린다. 파일 이름 = 내 id */
+export async function uploadTrainFace(dataUrl) {
+  const c = await client();
+  const user = await currentUser();
+  if (!user) throw new Error("로그인이 필요합니다.");
+  const blob = await (await fetch(dataUrl)).blob();
+  const { error } = await c.storage.from(TRAIN_BUCKET).upload(`${user.id}.jpg`, blob, { upsert: true, contentType: "image/jpeg" });
+  if (error) throw error;
+}
+
+/** 저장된 내 사진을 지우고 동의를 철회한다 */
+export async function deleteTrainFace() {
+  const c = await client();
+  const user = await currentUser();
+  if (!user) return;
+  const { error } = await c.storage.from(TRAIN_BUCKET).remove([`${user.id}.jpg`]);
+  if (error) throw error;
+  const { error: e2 } = await c.from("profiles").update({ train_consent: false }).eq("id", user.id);
+  if (e2) throw e2;
+}
+
+// ───────── 채팅 ─────────
+// messages 한 줄 = from 이 to 에게 보낸 메시지. 서로 좋아요를 누른(매칭된) 사이에서만 보낼 수 있다.
+
+export async function sendMessage(toId, body) {
+  const c = await client();
+  const user = await currentUser();
+  if (!user) throw new Error("로그인이 필요합니다.");
+  const { error } = await c.from("messages").insert({ from_id: user.id, to_id: toId, body });
+  if (error) throw error;
+}
+
+/** 내가 주고받은 모든 메시지를 상대별로 묶어 돌려준다: { 상대 id: [{ from: "me" | "them", text, ts }] } */
+export async function fetchChats() {
+  const c = await client();
+  const user = await currentUser();
+  if (!user) return {};
+  const { data, error } = await c.from("messages").select("from_id,to_id,body,created_at")
+    .or(`from_id.eq.${user.id},to_id.eq.${user.id}`).order("created_at", { ascending: true }).limit(2000);
+  if (error) throw error;
+  const chats = {};
+  for (const r of data) {
+    const mine = r.from_id === user.id;
+    (chats[mine ? r.to_id : r.from_id] ??= []).push({ from: mine ? "me" : "them", text: r.body, ts: Date.parse(r.created_at) });
+  }
+  return chats;
 }

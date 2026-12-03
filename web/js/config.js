@@ -69,8 +69,27 @@ export const REGION_GROUPS = {
 };
 export const DISTANCE_SCORE = { same: 1.0, group: 0.7, far: 0.3 };
 
-// 취향 학습: 좋아요 n개를 받으면 이상형 벡터 = (1-β)·고른 이상형 + β·좋아요한 얼굴 평균,  β = n / (n + LEARN_K)
+// 취향 학습: 만남 후 피드백에서 '또 보고 싶다'고 답한 상대의 동물상을 이상형에 반영한다.
+//   이상형 벡터 = (1-β)·고른 이상형 + β·피드백으로 모인 동물상 분포,  β = n / (n + LEARN_K)   (n = 반영한 표 수)
 export const LEARN_K = 5;
+
+// 만남 후 피드백 (매칭 탭 맨 위에서 묻는다)
+export const FEEDBACK = {
+  delayDays: 3,       // 매칭되고 며칠 뒤에 묻는지 (실제 회원)
+  delayDaysDemo: 0,   // 데모에서는 바로 물어서 흐름을 확인할 수 있게 한다
+  laterDays: 1,       // '나중에'를 누르면 며칠 뒤에 다시 묻는지 (한 번만 더 묻는다)
+  notYetDays: 7,      // '아직이요'를 고르면 며칠 뒤에 다시 묻는지
+  lookWeight: 2,      // '외모가 내 취향'을 고른 피드백은 이상형에 2표로 반영
+};
+// 좋았던 점. factor 가 있으면 그 항목의 중요도를 한 단계 올린다.
+export const FEEDBACK_REASONS = [
+  { id: "talk",     ko: "대화가 잘 통했어요" },
+  { id: "interest", ko: "관심사가 맞았어요", factor: "interest" },
+  { id: "look",     ko: "외모가 내 취향이었어요", factor: "face" },
+  { id: "manner",   ko: "매너가 좋았어요" },
+  { id: "bio",      ko: "자기소개와 같았어요" },
+  { id: "near",     ko: "가까워서 편했어요", factor: "distance" },
+];
 
 // 한 번에 보여 주는 추천 수
 export const DECK_SIZE = 5;
