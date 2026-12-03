@@ -170,6 +170,7 @@ face-matching/
 1. `export_onnx.py`를 실행하면 `face_type.onnx`(약 45MB)와 `meta.json`이 생성돼요.
    - 기본값은 `finetune_f100` 모델이에요. 실험에서 다른 모델이 더 좋았다면 `--ckpt`로 그 모델을 지정해요.
 2. 두 파일을 저장소의 `web/model/`에 넣고 commit/push해요.
+   - 확률 출력용 노트북으로 받은 `face_type_probabilities.onnx`를 넣어도 돼요. 앱이 두 이름을 모두 찾고, 출력 이름이 달라도 알아서 읽어요. 자세한 내용은 `web/model/README.md`에 있어요.
    - GitHub 파일 한도(100MB)보다 작아서 그대로 올릴 수 있어요.
 3. **로컬에서 웹 1단계 확인하기**: VS Code에서 `web/index.html`을 우클릭 → *Open with Live Server*. 또는:
    ```bash

@@ -19,7 +19,10 @@ export const CROP_MARGIN = 1.3;
 export const MEAN = [0.485, 0.456, 0.406];
 export const STD = [0.229, 0.224, 0.225];
 
-export const MODEL_URL = "./model/face_type.onnx";
+// 분류 모델 파일. 위에서부터 찾아서 처음 있는 파일을 쓴다.
+//   face_type.onnx               : training/export_onnx.py 결과
+//   face_type_probabilities.onnx : 확률 출력용 노트북 결과 (app_model_probabilities.zip 안의 파일)
+export const MODEL_URLS = ["./model/face_type.onnx", "./model/face_type_probabilities.onnx"];
 export const MEDIAPIPE_VERSION = "0.10.14";
 export const LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
