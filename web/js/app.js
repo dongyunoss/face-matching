@@ -850,7 +850,7 @@ function renderFeedback() {
   const done = fb.step === 4;
   $("fb-progress").style.width = done ? "100%" : `${Math.round(fb.step / 3 * 100)}%`;
   $("fb-step-no").textContent = done ? "" : `${fb.step}/3`;
-  $("fb-next").textContent = done ? "매칭 탭으로" : fb.step === 3 ? "보내기" : "다음";
+  $("fb-next").textContent = done ? "대화 탭으로" : fb.step === 3 ? "보내기" : "다음";
   $("fb-edit").hidden = !done;
 }
 
