@@ -1,13 +1,17 @@
 // 얼굴 검출(MediaPipe Face Landmarker) + 얼굴상 분류(ONNX Runtime Web). 모두 브라우저 안에서 실행된다.
-import { CLASSES, IMG_SIZE, LANDMARKER_MODEL_URL, MEAN, MEDIAPIPE_VERSION, MODEL_URL, QUALITY, STD } from "./config.js";
+import { CLASSES, IMG_SIZE, LANDMARKER_MODEL_URL, MEAN, MEDIAPIPE_VERSION, MODEL_URLS, QUALITY, STD } from "./config.js";
 import { drawAlignedFace } from "./facecrop.js";
 
 const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}`;
 let landmarker = null;
 let session = null;
 export let mockModel = false;   // 모델 파일이 없을 때 임시 결과로 UI 개발을 계속할 수 있게 함
+// 체험 모드: 외부 다운로드가 막힌 미리보기 페이지용. index.html 에서 window.PREVIEW_MODE = true 로 켠다.
+// 얼굴 검출 없이 사진 가운데를 잘라 임시 결과를 만든다 (재촬영 판정도 하지 않음).
+export const PREVIEW_MODE = Boolean(globalThis.PREVIEW_MODE);
 
 export async function initVision(onStatus = () => {}) {
+  if (PREVIEW_MODE) { mockModel = true; return { mockModel }; }
   onStatus("얼굴 검출기 불러오는 중…");
   const { FaceLandmarker, FilesetResolver } = await import(`${MP_BASE}/+esm`);
   const fileset = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
@@ -18,12 +22,12 @@ export async function initVision(onStatus = () => {}) {
   });
 
   onStatus("얼굴상 분류 모델 불러오는 중…");
-  const head = await fetch(MODEL_URL, { method: "HEAD" }).catch(() => null);
-  if (!head || !head.ok) {
+  const modelUrl = await findModel();
+  if (!modelUrl) {
     mockModel = true;
   } else {
     window.ort.env.wasm.numThreads = 1;
-    session = await window.ort.InferenceSession.create(MODEL_URL, { executionProviders: ["wasm"] });
+    session = await window.ort.InferenceSession.create(modelUrl, { executionProviders: ["wasm"] });
   }
   onStatus("");
   return { mockModel };
@@ -36,6 +40,13 @@ export async function initVision(onStatus = () => {}) {
 export function detectAndCrop(source, outCanvas) {
   const w = source.naturalWidth || source.videoWidth || source.width;
   const h = source.naturalHeight || source.videoHeight || source.height;
+  if (PREVIEW_MODE) {                      // 가운데 정사각형 크롭
+    const side = Math.min(w, h);
+    outCanvas.width = outCanvas.height = IMG_SIZE;
+    outCanvas.getContext("2d", { willReadFrequently: true })
+      .drawImage(source, (w - side) / 2, (h - side) / 2, side, side, 0, 0, IMG_SIZE, IMG_SIZE);
+    return { face: outCanvas, issue: null };
+  }
   const res = landmarker.detect(source);
   const faces = res.faceLandmarks || [];
   if (faces.length === 0) return { face: null, issue: "얼굴이 보이지 않아요. 얼굴이 화면 가운데 오도록 해 주세요." };
@@ -98,6 +109,34 @@ function imageStats(canvas) {
 }
 
 /** 224x224 얼굴 canvas -> 클래스별 확률 배열 (길이 = 클래스 수) */
+/** MODEL_URLS 중 실제로 있는 첫 번째 파일의 주소 (없으면 null -> 임시 결과 모드) */
+async function findModel() {
+  for (const url of MODEL_URLS) {
+    const res = await fetch(url, { method: "HEAD" }).catch(() => null);
+    // 파일이 없을 때 index.html 을 대신 돌려주는 서버가 있어서 HTML 응답은 없는 것으로 본다
+    if (res && res.ok && !(res.headers.get("content-type") || "").includes("text/html")) return url;
+  }
+  return null;
+}
+
+/**
+ * 모델 출력 -> 합이 1인 확률 배열.
+ * 확률을 바로 내는 모델(softmax 포함)은 그대로 쓰고, 점수(logits)를 내는 모델에만 softmax 를 한 번 적용한다.
+ */
+export function toProbabilities(values) {
+  const v = Array.from(values, Number);
+  if (v.length !== CLASSES.length) {
+    throw new Error(`모델 출력이 ${v.length}개예요. 동물상 ${CLASSES.length}개와 맞지 않아요 (학습 때의 클래스 목록을 확인해 주세요).`);
+  }
+  if (v.some(x => !Number.isFinite(x))) throw new Error("모델 출력에 숫자가 아닌 값이 있어요.");
+  const sum = v.reduce((a, b) => a + b, 0);
+  if (v.every(x => x >= 0 && x <= 1) && Math.abs(sum - 1) < 1e-3) return v;   // 이미 확률
+  const mx = Math.max(...v);
+  const e = v.map(x => Math.exp(x - mx));
+  const s = e.reduce((a, b) => a + b, 0);
+  return e.map(x => x / s);
+}
+
 export async function classify(faceCanvas) {
   const { data } = faceCanvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, IMG_SIZE, IMG_SIZE);
   const n = IMG_SIZE * IMG_SIZE;
@@ -109,8 +148,9 @@ export async function classify(faceCanvas) {
   }
   if (mockModel) return mockProbs(input);
   const tensor = new window.ort.Tensor("float32", input, [1, 3, IMG_SIZE, IMG_SIZE]);
-  const out = await session.run({ input: tensor });
-  return Array.from(out.probs.data);
+  // 입력·출력 이름은 모델마다 다를 수 있어서(probs / probabilities) 모델에 적힌 이름을 그대로 쓴다
+  const out = await session.run({ [session.inputNames[0]]: tensor });
+  return toProbabilities(out[session.outputNames[0]].data);
 }
 
 // 모델이 없을 때만 쓰는 가짜 확률 (같은 사진 -> 같은 결과)
