@@ -20,12 +20,12 @@ face-matching/
 ├─ training/                 # Python (Colab에서 실행)
 │  ├─ common.py              # 클래스 목록, 크롭/정규화 상수 (web/js/config.js와 같아야 함)
 │  ├─ facecrop.py            # MediaPipe 얼굴 정렬·크롭 (web/js/facecrop.js와 같은 수식)
-│  ├─ prepare_fairface.py    # 1일차: FairFace 추출 + 크롭
-│  ├─ make_assignments.py    # 2일차: 라벨러별 분량 배정
-│  ├─ merge_labels.py        # 2~3일차: soft label 생성 + Fleiss' kappa
-│  ├─ split_dataset.py       # 3일차: 중복 검사 + train/val/test 분리
-│  ├─ train.py               # 4일차: 학습 + 실험 (MLP / linear probe / fine-tune × 데이터 규모)
-│  ├─ export_onnx.py         # 5일차: ONNX 변환
+│  ├─ prepare_fairface.py    # 1단계: FairFace 추출 + 크롭
+│  ├─ make_assignments.py    # 2단계: 라벨러별 분량 배정
+│  ├─ merge_labels.py        # 2~3단계: soft label 생성 + Fleiss' kappa
+│  ├─ split_dataset.py       # 3단계: 중복 검사 + train/val/test 분리
+│  ├─ train.py               # 4단계: 학습 + 실험 (MLP / linear probe / fine-tune × 데이터 규모)
+│  ├─ export_onnx.py         # 5단계: ONNX 변환
 │  └─ make_demo_candidates.py# 데모 후보 생성
 ├─ notebooks/colab_pipeline.ipynb   # 위 스크립트를 순서대로 실행하는 Colab 노트북
 ├─ labeler/index.html        # 라벨링 도구 (설치 없이 브라우저로 열기)
@@ -55,17 +55,17 @@ face-matching/
 
 ## 일정별 진행 방법
 
-| 일차 | 할 일 |
+| 단계 | 할 일 |
 |---|---|
-| 1일차 | GitHub 저장소·환경 세팅, 이미지 데이터 추출 + MediaPipe로 얼굴 자르기(Colab), 기준표 작성 |
-| 2일차 | 파일럿 라벨링(50장) → 기준표 보완 → 본 라벨링 시작 |
-| 3일차 | 본 라벨링 마무리 → soft label 합치기, train/val/test 분리 |
-| 4일차 | 학습 및 실험(데이터 규모 4단계, 학습 방식 2종, MLP baseline) |
-| 5일차 | ONNX 변환, 웹 1단계(카메라 → 분류 → 데모 매칭) |
-| 6일차 | Render 배포, 2단계(Supabase 회원가입 + DB) |
-| 7일차 | 버그 수정, 결과 그래프, 발표 자료 |
+| 1단계 | GitHub 저장소·환경 세팅, 이미지 데이터 추출 + MediaPipe로 얼굴 자르기(Colab), 기준표 작성 |
+| 2단계 | 파일럿 라벨링(50장) → 기준표 보완 → 본 라벨링 시작 |
+| 3단계 | 본 라벨링 마무리 → soft label 합치기, train/val/test 분리 |
+| 4단계 | 학습 및 실험(데이터 규모 4단계, 학습 방식 2종, MLP baseline) |
+| 5단계 | ONNX 변환, 웹 1단계(카메라 → 분류 → 데모 매칭) |
+| 6단계 | Render 배포, 2단계(Supabase 회원가입 + DB) |
+| 7단계 | 버그 수정, 결과 그래프, 발표 자료 |
 
-### 1일차: 저장소·환경 세팅 + 데이터 준비 + 기준표
+### 1단계: 저장소·환경 세팅 + 데이터 준비 + 기준표
 
 **① GitHub 저장소·환경 세팅**
 1. 이 폴더를 VS Code로 열어요.
@@ -95,7 +95,7 @@ face-matching/
 **③ 기준표 작성**
 - 팀 회의에서 `labeler/index.html` 오른쪽의 **판단 기준표**(10종 설명)를 함께 다듬어요(파일 안의 `CLASSES` 배열).
 
-### 2일차: 파일럿 라벨링 → 기준표 보완 → 본 라벨링 시작
+### 2단계: 파일럿 라벨링 → 기준표 보완 → 본 라벨링 시작
 
 **① 라벨러 배정**
 1. Colab에서 `make_assignments.py`를 실행해요(팀원 이름은 노트북에서 수정).
@@ -129,7 +129,7 @@ face-matching/
 **④ 본 라벨링 시작**
 - 같은 라벨링 페이지에서 이름은 그대로 두고 **main 폴더**(870장)를 선택해 라벨링을 시작해요.
 
-### 3일차: 본 라벨링 마무리 → soft label 합치기 + 데이터 분리
+### 3단계: 본 라벨링 마무리 → soft label 합치기 + 데이터 분리
 1. 각자 **main 폴더 라벨링을 마무리**하고, 다시 CSV를 내보내 `labels_result/`의 기존 파일에 덮어써요(파일럿 + 본 라벨링이 한 파일에 들어 있음).
 2. 전원의 CSV가 모이면 `merge_labels.py`를 실행해요.
    ```python
@@ -142,7 +142,7 @@ face-matching/
    - 학습·검증·테스트 모두 **라벨링한 1,500장 안에서** 겹치지 않게 나눠요. 유효 표가 2개 미만인 사진은 제외돼요.
    - 모든 실험은 같은 Test 세트로 평가하고, Test는 모델 선택에 쓰지 않아요.
 
-### 4일차: 학습 및 실험 (Colab GPU, 30~60분)
+### 4단계: 학습 및 실험 (Colab GPU, 30~60분)
 `train.py --exp all`을 실행하면 아래 9개 실험이 한 번에 돌아가요.
 
 | 실험 | 설명 |
@@ -163,7 +163,7 @@ face-matching/
   - 정답은 최다 득표 클래스예요.
   - `vote_hit_rate`는 모델이 고른 클래스가 라벨러 중 1명 이상의 표를 받은 비율이에요. 정답이 하나로 정해지지 않는 과제라서 이 보조 지표도 같이 봐요.
 
-### 5일차: ONNX 변환 + 웹 1단계(카메라 → 분류 → 데모 매칭)
+### 5단계: ONNX 변환 + 웹 1단계(카메라 → 분류 → 데모 매칭)
 1. `export_onnx.py`를 실행하면 `face_type.onnx`(약 45MB)와 `meta.json`이 생성돼요.
    - 기본값은 `finetune_f100` 모델이에요. 실험에서 다른 모델이 더 좋았다면 `--ckpt`로 그 모델을 지정해요.
 2. 두 파일을 저장소의 `web/model/`에 넣고 commit/push해요.
@@ -178,7 +178,7 @@ face-matching/
    - 카메라는 `localhost`나 `https`에서만 동작해요.
    - 모델 파일이 없으면 노란 배너와 함께 **가짜 결과**가 나와요. 그래서 학습이 끝나기 전에도 웹 작업을 진행할 수 있어요.
 
-### 6일차: Render 배포 + 2단계(Supabase 회원가입 + DB)
+### 6단계: Render 배포 + 2단계(Supabase 회원가입 + DB)
 
 **Render 배포**
 1. render.com → New → **Static Site** → GitHub 저장소를 연결해요.
@@ -200,10 +200,12 @@ face-matching/
 6. 로그인한 뒤 **저장하고 실제 회원 중에서 찾기**를 누르면, 내 프로필과 확률 벡터가 저장되고 다른 회원 중에서 추천돼요.
    - 테스트할 때는 계정을 여러 개 만들어서 서로 매칭해 보면 돼요.
 
-### 7일차: 버그 수정, 결과 그래프, 발표 자료
+### 7단계: 버그 수정, 결과 그래프, 발표 자료
 - **버그 수정**: 배포 주소에서 PC·휴대폰으로 전체 흐름을 테스트하고, 브라우저 콘솔(F12) 오류를 확인해 고쳐요.
 - **결과 그래프**: `summary.csv`, `datasize.png`, 실험별 `curves.png`·`confusion.png`, 파일럿 kappa를 정리해요.
 - **발표 자료**: 데모 시나리오(카메라 촬영 → 동물상 → 이상형 선택 → Top 5 추천)와 실험 결과를 정리해요.
+
+### 추가: K-Face 안면 데이터의 일반인 156명 사진으로 테스트 진행 
 
 ---
 
